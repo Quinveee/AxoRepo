@@ -1,17 +1,12 @@
+# note: removed unused imports
 import pandas as pd
-import ast
 import numpy as np
-from itertools import chain
 import os
 from mlxtend.preprocessing import TransactionEncoder
 from mlxtend.frequent_patterns import association_rules, fpgrowth
-from typing import Dict, List, Literal, Optional
 import json
 from dotenv import load_dotenv
-import time
 import pymysql
-from sqlalchemy import create_engine
-
 
 '''
 lambda handler
@@ -89,8 +84,8 @@ def runFPGrowthTraining(
     """
     cursor = connection.cursor()
 
-    select_query = f"SELECT * FROM orders WHERE client_id='{client_id}'"
-    cursor.execute(select_query)
+    select_query = "SELECT * FROM orders WHERE client_id=%s"
+    cursor.execute(select_query, (client_id,))
 
     rows = cursor.fetchall()
     column_names = [desc[0] for desc in cursor.description]
@@ -100,7 +95,10 @@ def runFPGrowthTraining(
 
     df = df[df["quantity"] > 0]
     product_count = len(df.product_id.unique())
+    if product_count == 0:
+        return False
 
+    # note: np.repeat() has no effect, as TransactionEncoder() ignores the quantity column.
     df_new = pd.DataFrame(np.repeat(df.values, df.quantity, axis=0))
     df_new.columns = df.columns
 
@@ -110,6 +108,8 @@ def runFPGrowthTraining(
     te = TransactionEncoder()
     try:
         te_ary = te.fit(dataset).transform(dataset)
+    # note: fallback produces unstable rules, as upsellingAI.py uses product ID's instead 
+    # of product names. 
     except TypeError:
         dataset = [
             list(group["product_name"].values) for _, group in group_orders
@@ -119,7 +119,7 @@ def runFPGrowthTraining(
     df = pd.DataFrame(te_ary, columns=te.columns_)
 
     frequent_itemset = fpgrowth(
-        df, min_support=1 / product_count, use_colnames=True
+        df, min_support= 1 / product_count, use_colnames=True
     )
 
     rules = association_rules(frequent_itemset, metric="lift", min_threshold=1)
@@ -129,19 +129,27 @@ def runFPGrowthTraining(
 
     cursor = connection.cursor()
 
-    cursor.execute(f"DELETE FROM association_rules WHERE client_id='{client_id}'")
+    insert_query = "INSERT INTO association_rules (client_id, antecedents, " \
+                "consequents, support, confidence, lift) VALUES " \
+                "(%s, %s, %s, %s, %s, %s)"
 
-    connection.commit()
+    # note: changed so no rules are deleted if an error occurs during insertion. 
+    # This is to avoid losing all rules if a single rule fails to insert.
+    try: 
+        cursor.execute("DELETE FROM association_rules WHERE client_id=%s", (client_id,))
 
-    for row in rules.itertuples(index=False):
-        insert_query = f"INSERT INTO association_rules (client_id, antecedents, " \
-                       f"consequents, support, confidence, lift) VALUES " \
-                       f"('{client_id}','{row.antecedents}', '{row.consequents}'," \
-                       f" '{row.support}', '{row.confidence}', '{row.lift}')"
-        cursor.execute(insert_query)
+        for row in rules.itertuples(index=False):
+            # str() because pymysql cannot escape sets and numpy types as plain values
+            cursor.execute(insert_query, (
+                client_id, str(row.antecedents), str(row.consequents),
+                str(row.support), str(row.confidence), str(row.lift)))
 
-    connection.commit()
-    cursor.close()
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
 
     return True
 
@@ -162,8 +170,8 @@ def runMPPTraining(
     """
     cursor = connection.cursor()
 
-    select_query = f"SELECT * FROM orders WHERE client_id='{client_id}'"
-    cursor.execute(select_query)
+    select_query = "SELECT * FROM orders WHERE client_id=%s"
+    cursor.execute(select_query, (client_id,))
 
     rows = cursor.fetchall()
     column_names = [desc[0] for desc in cursor.description]
@@ -171,15 +179,16 @@ def runMPPTraining(
 
     cursor.close()
 
-    quantities = [{productId : sum(list(df_mpp[df_mpp["product_id"] == productId]["quantity"])) for productId in df_mpp["product_id"].unique()}]
-    
-    MostPopularProduct = sorted(quantities[0], key=quantities[0].get, reverse=True)
+    # Calculate the total quantity sold for each product and sort them in descending order
+    total_sold = df_mpp.groupby("product_id")["quantity"].sum()
+    MostPopularProduct = total_sold.sort_values(ascending=False).index.tolist()
 
     cursor = connection.cursor()
 
-    for key in range(1, len(MostPopularProduct)+1):
-        query = f"UPDATE products SET mpp = ('{key}') WHERE client_id = '{client_id}' AND product_id = '{MostPopularProduct[key-1]}' "
-        cursor.execute(query)
+    query = "UPDATE products SET mpp = %s WHERE client_id = %s AND product_id = %s"
+    for rank, product_id in enumerate(MostPopularProduct, start=1):
+        cursor.execute(query, (rank, client_id, str(product_id)))
+    
     connection.commit()
     cursor.close()
 
@@ -198,8 +207,9 @@ def runTraining(client_id : int) -> bool:
     """
     connection = getSQLConnection()
     runMPPTraining(client_id, connection)
-    runFPGrowthTraining(client_id, connection)
+    # note: if the training run failed we want to return False so the client can be notified.
+    trained = runFPGrowthTraining(client_id, connection)
     SQLConnectionClose(connection)
 
-    return True
+    return trained
 

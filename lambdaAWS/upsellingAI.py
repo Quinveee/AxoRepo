@@ -9,10 +9,6 @@ import time
 import pymysql
 
 
-st_predictItem = 0
-et_predictItem = 0
-
-
 '''
 lambda handler
 -------------------------------------------------------------------------------
@@ -29,19 +25,29 @@ def lambda_handler(event, context):
     Returns:
         Dict: Dictionary containing Status code and recommendations as a JSON string.
     """
+
+    # note: changed because JSON keys are always strings, but association rules use integer product IDs
+    shopping_cart = {int(product_id): quantity for product_id, quantity in event["shopping_cart"].items()}
+
+    # note: the defaults in getRecommendation where unused, 
+    # now they are used if the optional parameters are not provided
+    optional_parameters = [
+        "method",
+        "number_of_recommendations",
+        "minimum_percentage_of_total_price",
+        "maximum_percentage_of_total_price",
+        "support_weight",
+        "confidence_weight",
+        "lift_weight",
+        "consequent_support",
+        "duplicate_weight"]
+    provided_parameters = {name: event[name] for name in optional_parameters if event.get(name) is not None}
+
     recommendations = getRecommendation(
-    shopping_cart = event["shopping_cart"],
-    shopping_cart_price = event["shopping_cart_price"],
-    client_id = event["client_id"],
-    method = event["method"],
-    number_of_recommendations = event["number_of_recommendations"],
-    minimum_percentage_of_total_price = event["minimum_percentage_of_total_price"],
-    maximum_percentage_of_total_price = event["maximum_percentage_of_total_price"],
-    support_weight = event["support_weight"],
-    confidence_weight = event["confidence_weight"],
-    lift_weight = event["lift_weight"],
-    consequent_support = event["consequent_support"],
-    duplicate_weight = event["duplicate_weight"])
+        shopping_cart = shopping_cart,
+        shopping_cart_price = event["shopping_cart_price"],
+        client_id = event["client_id"],
+        **provided_parameters)
 
     return {
         "statusCode" : 200,
@@ -102,8 +108,9 @@ def pricesDataframeFromDatabase(
     """
     cursor = connection.cursor()
 
-    select_query = f"SELECT * FROM products WHERE client_id='{client_id}'"
-    cursor.execute(select_query)
+    # note: changed so it only selects product_id and price columns instead of all columns
+    select_query = "SELECT product_id, price FROM products WHERE client_id=%s"
+    cursor.execute(select_query, (client_id,))
 
     rows = cursor.fetchall()
     column_names = [desc[0] for desc in cursor.description]
@@ -129,15 +136,15 @@ def getMPP(
     """
     cursor = connector.cursor()
 
-    select_query = f"SELECT * FROM products WHERE client_id='{client_id}'"
-    cursor.execute(select_query)
+    # note: changed so it only selects product_id and mpp columns instead of all columns
+    # and immediately sort the DataFrame by the 'mpp' column (IS NULL values will be placed at the end of the DataFrame)
+    select_query = "SELECT product_id, mpp FROM products WHERE client_id=%s ORDER BY mpp IS NULL, mpp"
+    cursor.execute(select_query, (client_id,))
 
     rows = cursor.fetchall()
     column_names = [desc[0] for desc in cursor.description]
     df = pd.DataFrame(rows, columns=column_names)
-
-    rules_df = df.sort_values(by=['mpp'])
-    rules = rules_df["product_id"].values.tolist()
+    rules = df["product_id"].values.tolist()
 
     cursor.close()
     
@@ -169,10 +176,13 @@ def filteredRecommendationsWithThreshold(
     """
     
     filtered_list = []
+
+    # note: right now if only min or max percentage is provided, the other is ignored
     for recommendation in recommendation_list:
         if recommendation not in prices_df["product_id"].unique():
             continue
-        recommendation_price = prices_df[prices_df["product_id"] == recommendation]["price"].item()
+        # note: use iloc[0] instead of .items() so it takes the first price it finds instead of crashing
+        recommendation_price = prices_df[prices_df["product_id"] == recommendation]["price"].iloc[0]
 
         if (minimum_percentage_of_total_price is None or maximum_percentage_of_total_price is None) \
         and recommendation not in new_transaction.keys():
@@ -247,14 +257,14 @@ def compare(
 
 
 def featureWeight(
-    antecedent : int, 
+    antecedent : set[int], 
     new_transaction : Dict[int, int]
     ) -> int:
     """
     Returns the weight of a feature in a transaction based on its frequency.
 
     Args:
-        antecedent (int): The antecedent feature.
+        antecedent (set[int]): The antecedent features.
         new_transaction (Dict[int, int]): The shopping cart as a dictionary of product IDs and quantities.
 
     Returns:
@@ -294,8 +304,8 @@ def associationRulesFromDatabase(
     """
     cursor = connection.cursor()
 
-    select_query = f"SELECT * FROM association_rules WHERE client_id='{client_id}'"
-    cursor.execute(select_query)
+    select_query = "SELECT * FROM association_rules WHERE client_id=%s"
+    cursor.execute(select_query, (client_id,))
 
     rows = cursor.fetchall()
     column_names = [desc[0] for desc in cursor.description]
@@ -354,13 +364,21 @@ def predictItem(
     Returns:
         List[int]: The filtered list of recommended item IDs.
     """
+    # note: moved ValueError check to the top of the function to avoid unnecessary computations,
+    # and avoid code fall through if two rules recommend the same product and the second doesn't score higher
+    if method not in ["mixed", "confidence", "support", "lift"]:
+        raise ValueError("Invalid option. Please choose from: ""\'confidence\', \'support\', \'lift' or 'mixed' ")
+    
     prediction_items = {}
 
     for _, rule in rules_df.iterrows():
         antecedent = rule["antecedents"]
         consequents = rule["consequents"]
 
+        # Ensure that the cart does not contain non-purchased items
         dictionaryNoNan = dict((k, v) for k, v in new_transaction.items() if v > 0)
+        # Check if the antecedent is a subset of the keys in the new transaction and 
+        # that the consequents are not already in the new transaction
         if not set(antecedent).issubset(dictionaryNoNan.keys()) or set(consequents).issubset(dictionaryNoNan.keys()):
             continue
 
@@ -398,9 +416,9 @@ def predictItem(
                 or prediction_items[consequent] < support
             ):
                 prediction_items[consequent] = support
-            else:
-                raise ValueError("Invalid option. Please choose from: ""\'confidence\', \'support\', \'lift' or 'mixed' ")
-            
+
+    # If there are no predictions, use most popular consequents from the rules_df, 
+    # otherwise rank the predictions based on the specified method
     if not prediction_items:
         recommendation_list = list(
             chain(chain.from_iterable(rules_df["consequents"].value_counts().keys()))
@@ -417,8 +435,10 @@ def predictItem(
             duplicate_weight=duplicate_weight)
 
     else:
-        recommendation_list = sorted(prediction_items, key=prediction_items.get)
+        # note: added reverse=True because we want the highest values first
+        recommendation_list = sorted(prediction_items, key=prediction_items.get, reverse=True)
 
+    # suplement the recommendation list with the MPP and MFC if they are not already included
     for mfc in list(chain(chain.from_iterable(rules_df["consequents"].value_counts().keys()))):
         if mfc not in recommendation_list:
             recommendation_list.append(mfc)
@@ -457,7 +477,7 @@ def getRecommendation(
     confidence_weight : float = 1.0,
     lift_weight : float = 1.0,
     consequent_support : float = 1.0,
-    duplicate_weight : int = 1.0
+    duplicate_weight : float = 1.0
     ) -> List[int]:
     """
     Retrieves recommendations based on the given parameters.
@@ -474,7 +494,7 @@ def getRecommendation(
         confidence_weight (float, optional): The weight for confidence. Defaults to 1.0.
         lift_weight (float, optional): The weight for lift. Defaults to 1.0.
         consequent_support (float, optional): The weight for consequent support. Defaults to 1.0.
-        duplicate_weight (int, optional): The weight for duplicates. Defaults to 1.0.
+        duplicate_weight (float, optional): The weight for duplicates. Defaults to 1.0.
 
     Returns:
         List[int]: The list of recommended item IDs.
@@ -515,27 +535,29 @@ def testing() -> float:
     Returns:
         float: The total execution time of the function in seconds.
     """
+    shopping_cart = {934: 1, 940: 2, 909: 1}
+
     st = time.time()
 
     recommendations_getRecommendations_func = getRecommendation(
-        shopping_cart = {934: 1, 940:2, 909:1},
+        shopping_cart = shopping_cart,
         shopping_cart_price = 10,
         client_id = 102,
         method = "mixed",
         number_of_recommendations = 10,
         minimum_percentage_of_total_price = None,
         maximum_percentage_of_total_price = None,
-        support_weight = 1,
-        confidence_weight = 1,
-        lift_weight = 1,
-        consequent_support = 1,
-        duplicate_weight = 1)
+        support_weight = 1.0,
+        confidence_weight = 1.0,
+        lift_weight = 1.0,
+        consequent_support = 1.0,
+        duplicate_weight = 1.0)
 
     print("recommendations getRecommendation func: ", recommendations_getRecommendations_func)
 
     et = time.time()
 
-    print("cart: ", [934, 940, 909, 939, 954, 933, 927, 938])
+    print("cart: ", shopping_cart)
     running_time = et - st
     print("total execution time: ", running_time)
 
@@ -548,7 +570,7 @@ def averageRunningTime(iterations = 100) -> float:
     Calculate the average running time of the getRecommendation function.
 
     Args:
-        iterations (int): The number of iterations to run the testing function. Defaults to 10.
+        iterations (int): The number of iterations to run the testing function. Defaults to 100.
 
     Returns:
         float: The average running time in seconds.
@@ -559,6 +581,7 @@ def averageRunningTime(iterations = 100) -> float:
 
     return total_time / iterations
 
-testing()
-# print("average execution time: ", averageRunningTime())
+if __name__ == "__main__":
+    testing()
+    # print("average execution time: ", averageRunningTime())
 

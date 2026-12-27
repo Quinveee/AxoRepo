@@ -6,14 +6,11 @@ This repository currently contains the results of a 4 week project for the compa
 
 Required python libraries:
 
+(note: removed unnecessary imports)
 - pandas
-- ast
-- itertools
-- os
-- typing
-- json
+- numpy
+- mlxtend
 - dotenv
-- time
 - pymysql
 
 # Documentation
@@ -21,11 +18,11 @@ Required python libraries:
 ## 2 main python files
 
 - upsellingAI.py <br />
-Used to recommendations using pre-made association rules and an order basket as input.
-Also takes many other parameters to be specified later.  
+Used to recommend items using pre-made association rules, and an order basket as input.
+Takes in further parameters specified below.  
 
 - upsellingTraining.py<br />
-Used to generate assocation rules for a given client FoodTicket, using order data gathered by FoodTicket.
+Used to generate assocation rules for a given client of FoodTicket, using the order data gathered by FoodTicket.
 
 ## Implementation and parameter details
 
@@ -244,7 +241,7 @@ Used to generate assocation rules for a given client FoodTicket, using order dat
 
     Args:<br />
 
-        iterations (int): The number of iterations to run the testing function. Defaults to 10.
+        iterations (int): The number of iterations to run the testing function. Defaults to 100.
 
     Returns:<br />
 
